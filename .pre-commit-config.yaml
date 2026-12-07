@@ -36,13 +36,13 @@ repos:
           - id: taplo-format
 
     - repo: https://github.com/crate-ci/typos
-      rev: v1.52.2
+      rev: v1.53.0
       hooks:
           - id: typos
             args: []
 
     - repo: https://github.com/rbubley/mirrors-prettier
-      rev: v3.10.1
+      rev: v3.10.2
       hooks:
           - id: prettier
 
@@ -60,13 +60,13 @@ repos:
           - id: actionlint
 
     - repo: https://github.com/astral-sh/uv-pre-commit
-      rev: 0.13.10
+      rev: 0.13.13
       hooks:
           # Update the uv lockfile
           - id: uv-lock
 
     - repo: https://github.com/betterleaks/betterleaks
-      rev: v1.10.1
+      rev: v2.0.0-rc.18
       hooks:
           - id: betterleaks
 
