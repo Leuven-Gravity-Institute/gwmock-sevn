@@ -211,7 +211,7 @@ requires-dist = [{ name = "numpy", specifier = ">=2.3" }]
 build = [{ name = "build", specifier = ">=1.6.1" }]
 dev = [
     { name = "mutmut", specifier = ">=3.10.0" },
-    { name = "prek", specifier = ">=0.6.0" },
+    { name = "prek", specifier = ">=0.6.1" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-github-actions-annotate-failures", specifier = ">=0.4.3" },
