@@ -152,6 +152,19 @@ submitting a pull request—this guide will help you get started.
     every kind of item, how changed calls and their tolerances are compared, and what the check
     cannot see.
 
+    Some changes can alter what the tests run, and yet the check neither lists them nor counts them
+    as code. In this repository, among them are changes to:
+
+    - the root `CMakeLists.txt`, and `uv.lock`;
+    - the build settings in `pyproject.toml` (`[build-system]`, `[tool.scikit-build]`,
+      `[tool.setuptools_scm]`), and `requires-python` and `dependencies` under `[project]`;
+    - `[dependency-groups]`, when a package is added or gets another version (one that is dropped is
+      listed);
+    - files at the root that pytest or uv reads when they exist, such as `conftest.py` and
+      `.python-version`.
+
+    Leave them out of a pull request that declares an entry, and look for them when you review one.
+
     Marking an existing test `integration` takes it out of the default run, so it has to be declared
     too. **suiteguard (base-tests)** and **suiteguard (coverage)** do not run the tests with that
     mark. A test file that holds only such tests belongs in `checkers`, under
