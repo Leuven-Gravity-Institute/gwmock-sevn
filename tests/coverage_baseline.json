@@ -1,0 +1,22 @@
+{
+    "src/gwmock_sevn/__init__.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_sevn/_version.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_sevn/evolve.py": {
+        "branches": 88.88,
+        "lines": 97.01
+    },
+    "src/gwmock_sevn/tables.py": {
+        "branches": 96.42,
+        "lines": 100.0
+    },
+    "src/gwmock_sevn/version.py": {
+        "branches": 100.0,
+        "lines": 66.66
+    }
+}

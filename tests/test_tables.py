@@ -81,6 +81,20 @@ def test_the_installed_sevn_and_the_manifest_name_the_same_commit():
     assert tables.manifest()["commit"] == tables.SEVN_COMMIT
 
 
+def test_tables_are_kept_in_the_user_cache_unless_told_otherwise(monkeypatch, tmp_path):
+    """``GWMOCK_SEVN_CACHE`` comes first, then ``XDG_CACHE_HOME``, then ``~/.cache``."""
+    monkeypatch.setattr(tables.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("GWMOCK_SEVN_CACHE", str(tmp_path / "explicit"))
+    assert tables.cache_root() == tmp_path / "explicit"
+
+    monkeypatch.delenv("GWMOCK_SEVN_CACHE")
+    assert tables.cache_root() == tmp_path / "xdg" / "gwmock-sevn"
+
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert tables.cache_root() == tmp_path / "home" / ".cache" / "gwmock-sevn"
+
+
 def test_an_unknown_set_is_refused(fake_manifest):
     """An unknown set is refused."""
     with pytest.raises(ValueError, match="No table set 'other'"):
@@ -104,6 +118,38 @@ def test_a_set_is_downloaded_once_and_verified(monkeypatch, fake_manifest):
     assert len(requested) == 1
     assert f"sha={tables.SEVN_COMMIT}" in requested[0]
     assert requested[0].endswith("path=tables/tracks")
+    assert (directory / "0001" / "mass.dat").read_bytes() == b"1 2 3\n"
+
+
+def test_the_folders_of_the_archive_are_passed_over(monkeypatch, fake_manifest):
+    """GitLab's archives also list the folders that hold the files."""
+    buffer = io.BytesIO(_archive(fake_manifest, "tracks"))
+    with tarfile.open(fileobj=buffer) as tar:
+        files = [(member, tar.extractfile(member).read()) for member in tar.getmembers()]
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        folder = tarfile.TarInfo("sevn-abc-abc-tables-tracks/tables/tracks/0001")
+        folder.type = tarfile.DIRTYPE
+        tar.addfile(folder)
+        for member, content in files:
+            tar.addfile(member, io.BytesIO(content))
+    _serve(monkeypatch, [buffer.getvalue()])
+
+    directory = tables.fetch("tracks")
+
+    assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
+
+
+def test_a_cached_set_that_was_altered_is_downloaded_again(monkeypatch, fake_manifest):
+    """A cached file that no longer has its digest is never used."""
+    archive = _archive(fake_manifest, "tracks")
+    requested = _serve(monkeypatch, [archive, archive])
+    altered = tables.fetch("tracks") / "0001" / "mass.dat"
+    altered.write_bytes(b"9 9 9\n")
+
+    directory = tables.fetch("tracks")
+
+    assert len(requested) == 2
     assert (directory / "0001" / "mass.dat").read_bytes() == b"1 2 3\n"
 
 
@@ -134,6 +180,17 @@ def test_a_rate_limited_request_is_retried(monkeypatch, fake_manifest):
     tables.fetch("tracks")
 
     assert len(requested) == 2
+
+
+def test_a_request_refused_for_another_reason_is_not_retried(monkeypatch, fake_manifest):
+    """Only a rate limit passes with waiting."""
+    missing = urllib.error.HTTPError("u", 404, "Not Found", Message(), None)
+    requested = _serve(monkeypatch, [missing, _archive(fake_manifest, "tracks")])
+
+    with pytest.raises(urllib.error.HTTPError, match="404"):
+        tables.fetch("tracks")
+
+    assert len(requested) == 1
 
 
 def test_an_archive_entry_cannot_escape_the_cache(monkeypatch, fake_manifest, tmp_path):
