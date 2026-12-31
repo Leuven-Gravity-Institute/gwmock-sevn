@@ -24,7 +24,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Generator
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -112,12 +111,14 @@ class _PassingError(Exception):
         self.error = error
 
 
-def _blocks(url: str) -> Generator[bytes]:
-    """The body of *url*, block by block. Whatever goes wrong here is the network's or the server's failure."""
+def _body(url: str) -> bytes:
+    """The whole body of *url*. Whatever goes wrong here is the network's or the server's failure.
+
+    It is read in one call: a read with a size takes a connection that is closed too early for the end of the body.
+    """
     try:
         with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310 - fixed https URL
-            while block := response.read(1 << 20):
-                yield block
+            return response.read()
     except (OSError, http.client.HTTPException) as error:
         if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
             raise
@@ -145,9 +146,8 @@ def _download(url: str, target: Path) -> None:
     """
     for attempt in range(_ATTEMPTS):
         try:
-            with target.open("wb") as handle, contextlib.closing(_blocks(url)) as blocks:
-                for block in blocks:
-                    handle.write(block)
+            with target.open("wb") as handle:
+                handle.write(_body(url))
             return
         except _PassingError as failure:
             error = failure.error

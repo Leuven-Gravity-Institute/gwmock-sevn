@@ -5,9 +5,11 @@ from __future__ import annotations
 import errno
 import hashlib
 import http.client
+import http.server
 import io
 import ssl
 import tarfile
+import threading
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -231,23 +233,59 @@ def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure)
     assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
 
 
+@pytest.mark.parametrize("framing", ["length", "chunks"])
+def test_an_answer_that_is_cut_off_is_retried(monkeypatch, tmp_path, framing):
+    """A real server closes the connection after half of the body, then sends all of it."""
+    body = bytes(range(256)) * 20000
+    sent: list[int] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            part = body if sent else body[: len(body) // 2]
+            sent.append(len(part))
+            self.close_connection = True
+            self.send_response(200)
+            if framing == "length":
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(part)
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n" % len(body) + part + (b"\r\n0\r\n\r\n" if part == body else b""))
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setattr(tables.time, "sleep", lambda seconds: None)
+    target = tmp_path / "archive"
+    with http.server.HTTPServer(("127.0.0.1", 0), _Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            tables._download(f"http://127.0.0.1:{server.server_port}/", target)
+        finally:
+            server.shutdown()
+
+    assert sent == [len(body) // 2, len(body)]
+    assert target.read_bytes() == body
+
+
 @pytest.mark.parametrize(
     "failure",
     [http.client.IncompleteRead(b""), TimeoutError(), OSError(errno.EHOSTUNREACH, "No route to host")],
     ids=["cut off", "timeout", "no route"],
 )
 def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest, failure):
-    """What the first attempt wrote is not kept in front of the second one's bytes."""
+    """A failure while the body is read is retried like one of the request."""
     archive = _archive(fake_manifest, "tracks")
 
     class _BreaksOff(io.BytesIO):
         def read(self, size=-1):
-            block = super().read(size)
-            if block:
-                return block
             raise failure
 
-    answers = [_BreaksOff(archive + b"more than the whole archive"), io.BytesIO(archive)]
+    answers = [_BreaksOff(), io.BytesIO(archive)]
     monkeypatch.setattr(tables.urllib.request, "urlopen", lambda url, timeout: answers.pop(0))
     monkeypatch.setattr(tables.time, "sleep", lambda seconds: None)
     target = tables.cache_root().parent / "archive"
