@@ -17,6 +17,7 @@ import fcntl
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -114,18 +115,19 @@ class _PassingError(Exception):
 
 
 def _archive(url: str) -> bytes:
-    """The gzip archive at *url*. Whatever goes wrong here is the network's or the server's failure.
+    """The archive at *url*, a compressed tar file.
 
-    An answer can end early, or be another page, without an error of the connection, so the archive is
-    decompressed once: gzip's own end marker and checksum tell whether it is whole.
+    An answer can end early, or be another page, without an error of the connection. So the archive is
+    decompressed, which checks gzip's end marker and checksum, and its members are listed. A failure of
+    either is the server's, like one of the request.
     """
     try:
         with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310 - fixed https URL
             archive = response.read()
-        if not gzip.decompress(archive):
-            raise EOFError("The answer is empty")
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(archive)), mode="r:") as tar:
+            tar.getmembers()
         return archive
-    except (OSError, http.client.HTTPException, EOFError, zlib.error) as error:
+    except (OSError, http.client.HTTPException, EOFError, zlib.error, tarfile.TarError) as error:
         if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
             raise
         raise _PassingError(error) from error
@@ -148,7 +150,7 @@ def _download(url: str, target: Path) -> None:
     """Download *url* to *target*, waiting and retrying after a failure that can pass.
 
     Those are a rate limit, a server in trouble, a connection that fails or breaks off, and an answer that is
-    not a whole gzip archive. Any other status, such as 404, is raised at once, and so is a failure to write
+    not a whole archive. Any other status, such as 404, is raised at once, and so is a failure to write
     *target*.
     """
     for attempt in range(_ATTEMPTS):

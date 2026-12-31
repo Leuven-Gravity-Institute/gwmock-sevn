@@ -234,7 +234,9 @@ def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure)
     assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
 
 
-@pytest.mark.parametrize("answer", ["cut off", "empty", "a web page", "altered"])
+@pytest.mark.parametrize(
+    "answer", ["cut off", "empty", "a web page", "altered", "a compressed web page", "cut off before it was compressed"]
+)
 def test_an_answer_that_is_not_a_whole_archive_is_retried(monkeypatch, fake_manifest, answer):
     """The connection reports no error for any of these."""
     archive = _archive(fake_manifest, "tracks")
@@ -244,6 +246,8 @@ def test_an_answer_that_is_not_a_whole_archive_is_retried(monkeypatch, fake_mani
         "empty": b"",
         "a web page": b"<html>Please log in</html>",
         "altered": archive[:middle] + bytes([archive[middle] ^ 1]) + archive[middle + 1 :],
+        "a compressed web page": gzip.compress(b"<html>Please log in</html>"),
+        "cut off before it was compressed": gzip.compress(gzip.decompress(archive)[:600]),
     }
     requested = _serve(monkeypatch, [bad[answer], archive])
 
@@ -256,7 +260,7 @@ def test_an_answer_that_is_not_a_whole_archive_is_retried(monkeypatch, fake_mani
 @pytest.mark.parametrize("framing", ["length", "chunks", "until closed"])
 def test_an_answer_that_is_cut_off_is_retried(monkeypatch, tmp_path, framing):
     """A real server closes the connection after half of the body, then sends all of it."""
-    body = gzip.compress(bytes(range(256)) * 20000, compresslevel=0)
+    body = _archive({"a.dat": bytes(range(256)) * 20000}, "tracks")
     sent: list[int] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -367,7 +371,7 @@ def test_a_failure_of_the_local_disk_is_not_retried(monkeypatch, failure, step):
                 raise failure
             return _Broken()
 
-    requested = _serve(monkeypatch, [gzip.compress(b"the archive")] * 2)
+    requested = _serve(monkeypatch, [_archive({"a.dat": b"the table"}, "tracks")] * 2)
 
     with pytest.raises(type(failure)) as raised:
         tables._download("u", _Target())
