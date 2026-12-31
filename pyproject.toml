@@ -221,7 +221,8 @@ pytest_add_cli_args = [
 [tool.pyright]
 include = ["src/gwmock_sevn"]
 pythonVersion = "3.13"        # the oldest supported Python
-# Every file passes the default mode. These pass strict mode too; add new files here where they can pass it.
+# Every file passes the default mode. These pass strict mode too. A new file that can pass it is added here in a pull request
+# of its own, after the one that brings the code: any change to this list has to be declared.
 strict = ["src/gwmock_sevn/__init__.py", "src/gwmock_sevn/version.py"]
 
 [tool.ruff]

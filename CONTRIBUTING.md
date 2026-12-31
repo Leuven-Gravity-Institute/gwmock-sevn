@@ -57,8 +57,9 @@ submitting a pull request—this guide will help you get started.
     ```
 
     Every file must pass pyright's default mode. The files listed under `strict` in `[tool.pyright]`
-    (`pyproject.toml`) must also pass its strict mode. Add new files to that list where they can pass
-    it; taking a file off the list has to be declared (see `suiteguard (spec)` below).
+    (`pyproject.toml`) must also pass its strict mode. A new file that can pass it belongs on that
+    list. Any change to the list has to be declared (see `suiteguard (spec)` below), so add the file in
+    a pull request of its own after the one that brings the code.
 
     Pull request titles are validated in GitHub Actions (see
     `.github/workflows/semantic_pull_request.yml`) using the same Conventional
@@ -158,6 +159,8 @@ submitting a pull request—this guide will help you get started.
     - the root `CMakeLists.txt`, and `uv.lock`;
     - the build settings in `pyproject.toml` (`[build-system]`, `[tool.scikit-build]`,
       `[tool.setuptools_scm]`), and `requires-python` and `dependencies` under `[project]`;
+    - `[tool.uv]` in `pyproject.toml`, such as `override-dependencies`, which can replace the version
+      of any package;
     - `[dependency-groups]`, when a package is added or gets another version (one that is dropped is
       listed);
     - files at the root that pytest or uv reads when they exist, such as `conftest.py` and
