@@ -6,8 +6,8 @@ name: suiteguard
 #
 # pull_request_target runs this file as it is on main, so a pull request cannot change the jobs that
 # judge it, nor the commit that names the suiteguard they run. Those jobs run pull request code, so
-# add no secret, no write token and no cache here.
-on: # zizmor: ignore[dangerous-triggers] -- runs main's definition by design; read-only, no secrets, no cache
+# add no secret and no write token here, and save no cache: what they save, main's own runs would read.
+on: # zizmor: ignore[dangerous-triggers] -- runs main's definition by design; read-only, no secrets, saves no cache
     pull_request_target:
         branches: [main]
 
@@ -26,7 +26,21 @@ jobs:
                 check: [spec, base-tests, coverage]
         runs-on: ubuntu-latest
         timeout-minutes: 30
+        env:
+            GWMOCK_SEVN_CACHE: ${{ github.workspace }}/.sevn-cache
         steps:
+            # The track tables that ci.yml saved on main, since GitLab limits downloads. The tests check
+            # every file against its recorded digest and download a set that is missing or differs.
+            - name: Restore the SEVN track tables
+              if: matrix.check != 'spec'
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  # The same path as in ci.yml: it is part of what identifies a cache.
+                  path: .sevn-cache
+                  # ci.yml ends its key with the manifest's digest. The manifest is not checked out yet here,
+                  # so take the newest cache, whatever its digest.
+                  key: sevn-tables
+                  restore-keys: sevn-tables-
             - uses: isaac-cf-wong/suiteguard@4e19247da926c7558cebba28044cbfab2b09ff8d # v0.5.0
               with:
                   check: ${{ matrix.check }}
