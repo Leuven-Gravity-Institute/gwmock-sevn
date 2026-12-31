@@ -19,12 +19,12 @@ import http.client
 import json
 import os
 import shutil
-import ssl
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Generator
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -104,8 +104,31 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+class _PassingError(Exception):
+    """A failure of the server or the connection, as opposed to one of the local disk, that can pass with waiting."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+def _blocks(url: str) -> Generator[bytes]:
+    """The body of *url*, block by block. Whatever goes wrong here is the network's or the server's failure."""
+    try:
+        with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310 - fixed https URL
+            while block := response.read(1 << 20):
+                yield block
+    except (OSError, http.client.HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
+            raise
+        raise _PassingError(error) from error
+
+
 def _pause(attempt: int, error: Exception) -> float:
-    """The seconds to wait after failed attempt number *attempt* (from 0): what the server asks for, else doubling."""
+    """The seconds to wait after failed attempt number *attempt* (from 0).
+
+    It is what the server asks for, at most ``_LONGEST_PAUSE``; without that, it doubles with each attempt.
+    """
     if not isinstance(error, urllib.error.HTTPError):
         return _FIRST_PAUSE * 2**attempt
     asked = error.headers.get("Retry-After") or ""
@@ -118,16 +141,16 @@ def _download(url: str, target: Path) -> None:
     """Download *url* to *target*, waiting and retrying after a failure that can pass.
 
     Those are a rate limit, a server in trouble, and a connection that fails or breaks off. Any other
-    answer, such as 404, is raised at once.
+    answer, such as 404, is raised at once, and so is a failure to write *target*.
     """
     for attempt in range(_ATTEMPTS):
         try:
-            with urllib.request.urlopen(url, timeout=300) as response, target.open("wb") as handle:  # noqa: S310 - fixed https URL
-                shutil.copyfileobj(response, handle, 1 << 20)
+            with target.open("wb") as handle, contextlib.closing(_blocks(url)) as blocks:
+                for block in blocks:
+                    handle.write(block)
             return
-        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as error:
-            if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
-                raise
+        except _PassingError as failure:
+            error = failure.error
             if attempt == _ATTEMPTS - 1:
                 raise OSError(
                     f"Could not download {url}: {_ATTEMPTS} attempts failed, the last with {type(error).__name__}: {error}"

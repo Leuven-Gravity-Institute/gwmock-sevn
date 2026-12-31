@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import io
@@ -215,6 +216,7 @@ PASSING = {
     "closed without an answer": http.client.RemoteDisconnected("Remote end closed connection without response"),
     "timeout": TimeoutError("The read operation timed out"),
     "broken encryption": ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+    "network down": OSError(errno.ENETDOWN, "Network is down"),
 }
 
 
@@ -229,7 +231,12 @@ def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure)
     assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
 
 
-def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest):
+@pytest.mark.parametrize(
+    "failure",
+    [http.client.IncompleteRead(b""), TimeoutError(), OSError(errno.EHOSTUNREACH, "No route to host")],
+    ids=["cut off", "timeout", "no route"],
+)
+def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest, failure):
     """What the first attempt wrote is not kept in front of the second one's bytes."""
     archive = _archive(fake_manifest, "tracks")
 
@@ -238,7 +245,7 @@ def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest):
             block = super().read(size)
             if block:
                 return block
-            raise http.client.IncompleteRead(b"")
+            raise failure
 
     answers = [_BreaksOff(archive + b"more than the whole archive"), io.BytesIO(archive)]
     monkeypatch.setattr(tables.urllib.request, "urlopen", lambda url, timeout: answers.pop(0))
@@ -277,16 +284,35 @@ def test_an_answer_that_waiting_cannot_change_is_not_retried(monkeypatch, fake_m
     assert len(requested) == 1
 
 
-def test_a_full_disk_is_not_retried(monkeypatch, fake_manifest):
-    """Only failures of the download are; one of the local disk is raised as it is."""
-    full = OSError(28, "No space left on device")
-    requested = _serve(monkeypatch, [full, _archive(fake_manifest, "tracks")])
+@pytest.mark.parametrize("step", ["open", "write"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError(errno.ENOSPC, "No space left on device"),
+        TimeoutError(errno.ETIMEDOUT, "A network file system timed out"),
+    ],
+    ids=["full disk", "timeout"],
+)
+def test_a_failure_of_the_local_disk_is_not_retried(monkeypatch, failure, step):
+    """Only failures of the download are, even where the disk raises an error of the same class."""
 
-    with pytest.raises(OSError, match="No space left on device") as raised:
-        tables.fetch("tracks")
+    class _Broken(io.BytesIO):
+        def write(self, block):
+            raise failure
 
-    assert raised.value is full
-    assert len(requested) == 1
+    class _Target:
+        def open(self, mode):
+            if step == "open":
+                raise failure
+            return _Broken()
+
+    requested = _serve(monkeypatch, [b"the archive"] * 2)
+
+    with pytest.raises(type(failure)) as raised:
+        tables._download("u", _Target())
+
+    assert raised.value is failure
+    assert len(requested) == (step == "write")
 
 
 @pytest.mark.parametrize(
