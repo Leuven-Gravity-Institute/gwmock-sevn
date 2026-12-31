@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -233,10 +234,29 @@ def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure)
     assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
 
 
-@pytest.mark.parametrize("framing", ["length", "chunks"])
+@pytest.mark.parametrize("answer", ["cut off", "empty", "a web page", "altered"])
+def test_an_answer_that_is_not_a_whole_archive_is_retried(monkeypatch, fake_manifest, answer):
+    """The connection reports no error for any of these."""
+    archive = _archive(fake_manifest, "tracks")
+    middle = len(archive) // 2
+    bad = {
+        "cut off": archive[:middle],
+        "empty": b"",
+        "a web page": b"<html>Please log in</html>",
+        "altered": archive[:middle] + bytes([archive[middle] ^ 1]) + archive[middle + 1 :],
+    }
+    requested = _serve(monkeypatch, [bad[answer], archive])
+
+    directory = tables.fetch("tracks")
+
+    assert len(requested) == 2
+    assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
+
+
+@pytest.mark.parametrize("framing", ["length", "chunks", "until closed"])
 def test_an_answer_that_is_cut_off_is_retried(monkeypatch, tmp_path, framing):
     """A real server closes the connection after half of the body, then sends all of it."""
-    body = bytes(range(256)) * 20000
+    body = gzip.compress(bytes(range(256)) * 20000, compresslevel=0)
     sent: list[int] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -249,6 +269,9 @@ def test_an_answer_that_is_cut_off_is_retried(monkeypatch, tmp_path, framing):
             self.send_response(200)
             if framing == "length":
                 self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(part)
+            elif framing == "until closed":
                 self.end_headers()
                 self.wfile.write(part)
             else:
@@ -344,7 +367,7 @@ def test_a_failure_of_the_local_disk_is_not_retried(monkeypatch, failure, step):
                 raise failure
             return _Broken()
 
-    requested = _serve(monkeypatch, [b"the archive"] * 2)
+    requested = _serve(monkeypatch, [gzip.compress(b"the archive")] * 2)
 
     with pytest.raises(type(failure)) as raised:
         tables._download("u", _Target())

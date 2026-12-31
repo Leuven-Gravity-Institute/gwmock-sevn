@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import http.client
 import json
@@ -24,6 +25,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -111,15 +113,19 @@ class _PassingError(Exception):
         self.error = error
 
 
-def _body(url: str) -> bytes:
-    """The whole body of *url*. Whatever goes wrong here is the network's or the server's failure.
+def _archive(url: str) -> bytes:
+    """The gzip archive at *url*. Whatever goes wrong here is the network's or the server's failure.
 
-    It is read in one call: a read with a size takes a connection that is closed too early for the end of the body.
+    An answer can end early, or be another page, without an error of the connection, so the archive is
+    decompressed once: gzip's own end marker and checksum tell whether it is whole.
     """
     try:
         with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310 - fixed https URL
-            return response.read()
-    except (OSError, http.client.HTTPException) as error:
+            archive = response.read()
+        if not gzip.decompress(archive):
+            raise EOFError("The answer is empty")
+        return archive
+    except (OSError, http.client.HTTPException, EOFError, zlib.error) as error:
         if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
             raise
         raise _PassingError(error) from error
@@ -141,13 +147,14 @@ def _pause(attempt: int, error: Exception) -> float:
 def _download(url: str, target: Path) -> None:
     """Download *url* to *target*, waiting and retrying after a failure that can pass.
 
-    Those are a rate limit, a server in trouble, and a connection that fails or breaks off. Any other
-    answer, such as 404, is raised at once, and so is a failure to write *target*.
+    Those are a rate limit, a server in trouble, a connection that fails or breaks off, and an answer that is
+    not a whole gzip archive. Any other status, such as 404, is raised at once, and so is a failure to write
+    *target*.
     """
     for attempt in range(_ATTEMPTS):
         try:
             with target.open("wb") as handle:
-                handle.write(_body(url))
+                handle.write(_archive(url))
             return
         except _PassingError as failure:
             error = failure.error
