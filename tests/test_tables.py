@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import gzip
 import hashlib
+import http.client
+import http.server
 import io
+import ssl
 import tarfile
+import threading
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -191,6 +197,213 @@ def test_a_request_refused_for_another_reason_is_not_retried(monkeypatch, fake_m
         tables.fetch("tracks")
 
     assert len(requested) == 1
+
+
+def _refused(status: int, **headers: str) -> urllib.error.HTTPError:
+    """The error of a request answered with *status*."""
+    message = Message()
+    for name, value in headers.items():
+        message[name.replace("_", "-")] = value
+    return urllib.error.HTTPError("u", status, "refused", message, None)
+
+
+PASSING = {
+    "request timeout": _refused(408),
+    "rate limit": _refused(429),
+    "server error": _refused(500),
+    "bad gateway": _refused(502),
+    "unavailable": _refused(503),
+    "gateway timeout": _refused(504),
+    "no connection": urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+    "connection reset": ConnectionResetError(104, "Connection reset by peer"),
+    "closed without an answer": http.client.RemoteDisconnected("Remote end closed connection without response"),
+    "timeout": TimeoutError("The read operation timed out"),
+    "broken encryption": ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+    "network down": OSError(errno.ENETDOWN, "Network is down"),
+}
+
+
+@pytest.mark.parametrize("failure", PASSING.values(), ids=PASSING.keys())
+def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure):
+    """The second attempt succeeds, and its files are the ones kept."""
+    requested = _serve(monkeypatch, [failure, _archive(fake_manifest, "tracks")])
+
+    directory = tables.fetch("tracks")
+
+    assert len(requested) == 2
+    assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
+
+
+@pytest.mark.parametrize(
+    "answer", ["cut off", "empty", "a web page", "altered", "a compressed web page", "cut off before it was compressed"]
+)
+def test_an_answer_that_is_not_a_whole_archive_is_retried(monkeypatch, fake_manifest, answer):
+    """The connection reports no error for any of these."""
+    archive = _archive(fake_manifest, "tracks")
+    middle = len(archive) // 2
+    bad = {
+        "cut off": archive[:middle],
+        "empty": b"",
+        "a web page": b"<html>Please log in</html>",
+        "altered": archive[:middle] + bytes([archive[middle] ^ 1]) + archive[middle + 1 :],
+        "a compressed web page": gzip.compress(b"<html>Please log in</html>"),
+        "cut off before it was compressed": gzip.compress(gzip.decompress(archive)[:600]),
+    }
+    requested = _serve(monkeypatch, [bad[answer], archive])
+
+    directory = tables.fetch("tracks")
+
+    assert len(requested) == 2
+    assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
+
+
+@pytest.mark.parametrize("framing", ["length", "chunks", "until closed"])
+def test_an_answer_that_is_cut_off_is_retried(monkeypatch, tmp_path, framing):
+    """A real server closes the connection after half of the body, then sends all of it."""
+    body = _archive({"a.dat": bytes(range(256)) * 20000}, "tracks")
+    sent: list[int] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            part = body if sent else body[: len(body) // 2]
+            sent.append(len(part))
+            self.close_connection = True
+            self.send_response(200)
+            if framing == "length":
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(part)
+            elif framing == "until closed":
+                self.end_headers()
+                self.wfile.write(part)
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n" % len(body) + part + (b"\r\n0\r\n\r\n" if part == body else b""))
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setattr(tables.time, "sleep", lambda seconds: None)
+    target = tmp_path / "archive"
+    with http.server.HTTPServer(("127.0.0.1", 0), _Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            tables._download(f"http://127.0.0.1:{server.server_port}/", target)
+        finally:
+            server.shutdown()
+
+    assert sent == [len(body) // 2, len(body)]
+    assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [http.client.IncompleteRead(b""), TimeoutError(), OSError(errno.EHOSTUNREACH, "No route to host")],
+    ids=["cut off", "timeout", "no route"],
+)
+def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest, failure):
+    """A failure while the body is read is retried like one of the request."""
+    archive = _archive(fake_manifest, "tracks")
+
+    class _BreaksOff(io.BytesIO):
+        def read(self, size=-1):
+            raise failure
+
+    answers = [_BreaksOff(), io.BytesIO(archive)]
+    monkeypatch.setattr(tables.urllib.request, "urlopen", lambda url, timeout: answers.pop(0))
+    monkeypatch.setattr(tables.time, "sleep", lambda seconds: None)
+    target = tables.cache_root().parent / "archive"
+
+    tables._download("u", target)
+
+    assert answers == []
+    assert target.read_bytes() == archive
+
+
+@pytest.mark.parametrize("failure", [PASSING["unavailable"], PASSING["no connection"]], ids=["answer", "connection"])
+def test_a_failure_that_lasts_is_reported(monkeypatch, fake_manifest, tmp_path, failure):
+    """After the last attempt the error says what was tried and what went wrong."""
+    requested = _serve(monkeypatch, [failure] * 10)
+
+    with pytest.raises(
+        OSError, match=r"path=tables/tracks: 6 attempts failed, the last with \w+Error: .*refused"
+    ) as raised:
+        tables.fetch("tracks")
+
+    assert raised.value.__cause__ is failure
+    assert len(requested) == 6
+    assert not list((tmp_path / "cache").rglob("mass.dat"))
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 501])
+def test_an_answer_that_waiting_cannot_change_is_not_retried(monkeypatch, fake_manifest, status):
+    """The server's own error is raised at once."""
+    requested = _serve(monkeypatch, [_refused(status), _archive(fake_manifest, "tracks")])
+
+    with pytest.raises(urllib.error.HTTPError, match=str(status)):
+        tables.fetch("tracks")
+
+    assert len(requested) == 1
+
+
+@pytest.mark.parametrize("step", ["open", "write"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError(errno.ENOSPC, "No space left on device"),
+        TimeoutError(errno.ETIMEDOUT, "A network file system timed out"),
+    ],
+    ids=["full disk", "timeout"],
+)
+def test_a_failure_of_the_local_disk_is_not_retried(monkeypatch, failure, step):
+    """Only failures of the download are, even where the disk raises an error of the same class."""
+
+    class _Broken(io.BytesIO):
+        def write(self, block):
+            raise failure
+
+    class _Target:
+        def open(self, mode):
+            if step == "open":
+                raise failure
+            return _Broken()
+
+    requested = _serve(monkeypatch, [_archive({"a.dat": b"the table"}, "tracks")] * 2)
+
+    with pytest.raises(type(failure)) as raised:
+        tables._download("u", _Target())
+
+    assert raised.value is failure
+    assert len(requested) == (step == "write")
+
+
+@pytest.mark.parametrize(
+    ("failure", "pauses"),
+    [
+        pytest.param(_refused(429), [15, 30, 60, 120, 240], id="rate limit"),
+        pytest.param(_refused(503), [1, 2, 4, 8, 16], id="server in trouble"),
+        pytest.param(ConnectionResetError(), [1, 2, 4, 8, 16], id="connection"),
+        pytest.param(_refused(429, Retry_After="7"), [7] * 5, id="the server says how long"),
+        pytest.param(_refused(503, Retry_After="0"), [0] * 5, id="the server says now"),
+        pytest.param(_refused(429, Retry_After="86400"), [300] * 5, id="the server says too long"),
+        pytest.param(
+            _refused(503, Retry_After="Wed, 21 Oct 2026 07:28:00 GMT"), [1, 2, 4, 8, 16], id="the server gives a date"
+        ),
+    ],
+)
+def test_the_pauses_between_attempts(monkeypatch, fake_manifest, failure, pauses):
+    """They double, unless the server says how long to wait; and they are bounded."""
+    _serve(monkeypatch, [failure] * 10)
+    slept: list[float] = []
+    monkeypatch.setattr(tables.time, "sleep", slept.append)
+
+    with pytest.raises(OSError, match="6 attempts failed"):
+        tables.fetch("tracks")
+
+    assert slept == pauses
 
 
 def test_an_archive_entry_cannot_escape_the_cache(monkeypatch, fake_manifest, tmp_path):
