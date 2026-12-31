@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
+import ssl
 import tarfile
 import urllib.error
 from email.message import Message
@@ -191,6 +193,126 @@ def test_a_request_refused_for_another_reason_is_not_retried(monkeypatch, fake_m
         tables.fetch("tracks")
 
     assert len(requested) == 1
+
+
+def _refused(status: int, **headers: str) -> urllib.error.HTTPError:
+    """The error of a request answered with *status*."""
+    message = Message()
+    for name, value in headers.items():
+        message[name.replace("_", "-")] = value
+    return urllib.error.HTTPError("u", status, "refused", message, None)
+
+
+PASSING = {
+    "request timeout": _refused(408),
+    "rate limit": _refused(429),
+    "server error": _refused(500),
+    "bad gateway": _refused(502),
+    "unavailable": _refused(503),
+    "gateway timeout": _refused(504),
+    "no connection": urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+    "connection reset": ConnectionResetError(104, "Connection reset by peer"),
+    "closed without an answer": http.client.RemoteDisconnected("Remote end closed connection without response"),
+    "timeout": TimeoutError("The read operation timed out"),
+    "broken encryption": ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+}
+
+
+@pytest.mark.parametrize("failure", PASSING.values(), ids=PASSING.keys())
+def test_a_failure_that_can_pass_is_retried(monkeypatch, fake_manifest, failure):
+    """The second attempt succeeds, and its files are the ones kept."""
+    requested = _serve(monkeypatch, [failure, _archive(fake_manifest, "tracks")])
+
+    directory = tables.fetch("tracks")
+
+    assert len(requested) == 2
+    assert {path: (directory / path).read_bytes() for path in fake_manifest} == fake_manifest
+
+
+def test_a_download_that_breaks_off_starts_again(monkeypatch, fake_manifest):
+    """What the first attempt wrote is not kept in front of the second one's bytes."""
+    archive = _archive(fake_manifest, "tracks")
+
+    class _BreaksOff(io.BytesIO):
+        def read(self, size=-1):
+            block = super().read(size)
+            if block:
+                return block
+            raise http.client.IncompleteRead(b"")
+
+    answers = [_BreaksOff(archive + b"more than the whole archive"), io.BytesIO(archive)]
+    monkeypatch.setattr(tables.urllib.request, "urlopen", lambda url, timeout: answers.pop(0))
+    monkeypatch.setattr(tables.time, "sleep", lambda seconds: None)
+    target = tables.cache_root().parent / "archive"
+
+    tables._download("u", target)
+
+    assert answers == []
+    assert target.read_bytes() == archive
+
+
+@pytest.mark.parametrize("failure", [PASSING["unavailable"], PASSING["no connection"]], ids=["answer", "connection"])
+def test_a_failure_that_lasts_is_reported(monkeypatch, fake_manifest, tmp_path, failure):
+    """After the last attempt the error says what was tried and what went wrong."""
+    requested = _serve(monkeypatch, [failure] * 10)
+
+    with pytest.raises(
+        OSError, match=r"path=tables/tracks: 6 attempts failed, the last with \w+Error: .*refused"
+    ) as raised:
+        tables.fetch("tracks")
+
+    assert raised.value.__cause__ is failure
+    assert len(requested) == 6
+    assert not list((tmp_path / "cache").rglob("mass.dat"))
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 501])
+def test_an_answer_that_waiting_cannot_change_is_not_retried(monkeypatch, fake_manifest, status):
+    """The server's own error is raised at once."""
+    requested = _serve(monkeypatch, [_refused(status), _archive(fake_manifest, "tracks")])
+
+    with pytest.raises(urllib.error.HTTPError, match=str(status)):
+        tables.fetch("tracks")
+
+    assert len(requested) == 1
+
+
+def test_a_full_disk_is_not_retried(monkeypatch, fake_manifest):
+    """Only failures of the download are; one of the local disk is raised as it is."""
+    full = OSError(28, "No space left on device")
+    requested = _serve(monkeypatch, [full, _archive(fake_manifest, "tracks")])
+
+    with pytest.raises(OSError, match="No space left on device") as raised:
+        tables.fetch("tracks")
+
+    assert raised.value is full
+    assert len(requested) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "pauses"),
+    [
+        pytest.param(_refused(429), [15, 30, 60, 120, 240], id="rate limit"),
+        pytest.param(_refused(503), [1, 2, 4, 8, 16], id="server in trouble"),
+        pytest.param(ConnectionResetError(), [1, 2, 4, 8, 16], id="connection"),
+        pytest.param(_refused(429, Retry_After="7"), [7] * 5, id="the server says how long"),
+        pytest.param(_refused(503, Retry_After="0"), [0] * 5, id="the server says now"),
+        pytest.param(_refused(429, Retry_After="86400"), [300] * 5, id="the server says too long"),
+        pytest.param(
+            _refused(503, Retry_After="Wed, 21 Oct 2026 07:28:00 GMT"), [1, 2, 4, 8, 16], id="the server gives a date"
+        ),
+    ],
+)
+def test_the_pauses_between_attempts(monkeypatch, fake_manifest, failure, pauses):
+    """They double, unless the server says how long to wait; and they are bounded."""
+    _serve(monkeypatch, [failure] * 10)
+    slept: list[float] = []
+    monkeypatch.setattr(tables.time, "sleep", slept.append)
+
+    with pytest.raises(OSError, match="6 attempts failed"):
+        tables.fetch("tracks")
+
+    assert slept == pauses
 
 
 def test_an_archive_entry_cannot_escape_the_cache(monkeypatch, fake_manifest, tmp_path):

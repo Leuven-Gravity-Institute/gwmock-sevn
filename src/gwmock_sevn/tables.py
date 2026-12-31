@@ -15,9 +15,11 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import shutil
+import ssl
 import tarfile
 import tempfile
 import time
@@ -36,9 +38,17 @@ SEVN_COMMIT = "bfd71ed7c7437e0d66d4af98f7b7f1998de4216e"
 _ARCHIVE_URL = (
     "https://gitlab.com/api/v4/projects/sevncodes%2Fsevn/repository/archive.tar.gz?sha={commit}&path=tables/{table_set}"
 )
-#: GitLab rate-limits archive requests (HTTP 429); a refused request is retried this many times.
+#: A download that fails for a reason that can pass is tried this many times in all.
 _ATTEMPTS = 6
+#: GitLab rate-limits archive requests with this status.
 _TOO_MANY_REQUESTS = 429
+#: The answers that can pass with waiting: the rate limit, a request timeout and a server in trouble.
+_PASSING_STATUS = frozenset({408, _TOO_MANY_REQUESTS, 500, 502, 503, 504})
+#: The first pause in seconds, doubled after each attempt: a rate limit takes longer to pass than a lost connection.
+_FIRST_PAUSE = 1.0
+_FIRST_PAUSE_RATE_LIMIT = 15.0
+#: The longest pause that a server's ``Retry-After`` can ask for, in seconds.
+_LONGEST_PAUSE = 300.0
 
 
 def cache_root() -> Path:
@@ -94,17 +104,35 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _pause(attempt: int, error: Exception) -> float:
+    """The seconds to wait after failed attempt number *attempt* (from 0): what the server asks for, else doubling."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return _FIRST_PAUSE * 2**attempt
+    asked = error.headers.get("Retry-After") or ""
+    if asked.isdecimal():
+        return min(float(asked), _LONGEST_PAUSE)
+    return (_FIRST_PAUSE_RATE_LIMIT if error.code == _TOO_MANY_REQUESTS else _FIRST_PAUSE) * 2**attempt
+
+
 def _download(url: str, target: Path) -> None:
-    """Download *url* to *target*, waiting and retrying while the server answers 429."""
+    """Download *url* to *target*, waiting and retrying after a failure that can pass.
+
+    Those are a rate limit, a server in trouble, and a connection that fails or breaks off. Any other
+    answer, such as 404, is raised at once.
+    """
     for attempt in range(_ATTEMPTS):
         try:
             with urllib.request.urlopen(url, timeout=300) as response, target.open("wb") as handle:  # noqa: S310 - fixed https URL
                 shutil.copyfileobj(response, handle, 1 << 20)
             return
-        except urllib.error.HTTPError as error:
-            if error.code != _TOO_MANY_REQUESTS or attempt == _ATTEMPTS - 1:
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in _PASSING_STATUS:
                 raise
-            time.sleep(float(error.headers.get("Retry-After") or 15 * 2**attempt))
+            if attempt == _ATTEMPTS - 1:
+                raise OSError(
+                    f"Could not download {url}: {_ATTEMPTS} attempts failed, the last with {type(error).__name__}: {error}"
+                ) from error
+            time.sleep(_pause(attempt, error))
 
 
 def _verified(directory: Path, recorded: dict[str, dict[str, Any]]) -> list[str]:
@@ -131,7 +159,7 @@ def fetch(table_set: str, commit: str = SEVN_COMMIT) -> Path:
 
     Raises:
         ValueError: If *table_set* is not recorded at *commit*.
-        OSError: If the downloaded files do not match the recorded digests.
+        OSError: If the download fails, or the downloaded files do not match the recorded digests.
     """
     recorded = manifest(commit)["sets"]
     if table_set not in recorded:
