@@ -105,6 +105,7 @@ include_namespace_packages = true
 src = ["src", "scripts", "extern", "patches"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
+# The tables of this file that set up the tests, their coverage, the linter, the type checker and the mutation tests.
 settings = [
   "tool.pytest",
   "tool.coverage",
@@ -112,7 +113,7 @@ settings = [
   "tool.pyright",
   "tool.mutmut",
 ]
-# The first three are the defaults of suiteguard; then the settings of the other linters.
+# Of these files, the first three are the defaults of suiteguard; the others set up more linters and a formatter.
 files = [
   ".pre-commit-config.yaml",
   ".github/workflows/*.yml",

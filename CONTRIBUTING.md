@@ -152,6 +152,13 @@ submitting a pull request—this guide will help you get started.
     every kind of item, how changed calls and their tolerances are compared, and what the check
     cannot see.
 
+    In this repository it also does not see a change to the root `CMakeLists.txt`, to `uv.lock`, or
+    to what `pyproject.toml` says about the build and about the package's own dependencies
+    (`[build-system]`, `[tool.scikit-build]`, `[tool.setuptools_scm]`, `dependencies` under
+    `[project]`). Such a change can alter what the tests run, but it is neither listed nor counted
+    as code. Leave it out of a pull request that declares an entry, and look for it when you review
+    one.
+
     Marking an existing test `integration` takes it out of the default run, so it has to be declared
     too. **suiteguard (base-tests)** and **suiteguard (coverage)** do not run the tests with that
     mark. A test file that holds only such tests belongs in `checkers`, under
