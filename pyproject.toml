@@ -33,6 +33,7 @@ dev = [
   "pytest>=9.2.0",
   "mutmut>=3.10.0",
   "zizmor>=1.33.1",
+  "pyright==1.1.414",
 ]
 docs = ["zensical>=0.1.8", "mkdocstrings-python>=2.0.12"]
 build = ["build>=1.6.1"]
@@ -104,7 +105,13 @@ include_namespace_packages = true
 src = ["src", "scripts", "extern", "patches"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
-settings = ["tool.pytest", "tool.coverage", "tool.ruff"]
+settings = [
+  "tool.pytest",
+  "tool.coverage",
+  "tool.ruff",
+  "tool.pyright",
+  "tool.mutmut",
+]
 # The first three are the defaults of suiteguard; then the settings of the other linters.
 files = [
   ".pre-commit-config.yaml",
@@ -209,6 +216,12 @@ pytest_add_cli_args = [
 # the next in-process pytest run then re-imports a C extension and dies with
 # "ImportError: cannot load module more than once per process", because a C extension cannot be
 # initialised twice in one interpreter.
+
+[tool.pyright]
+include = ["src/gwmock_sevn"]
+pythonVersion = "3.13"        # the oldest supported Python
+# Every file passes the default mode. These pass strict mode too; add new files here where they can pass it.
+strict = ["src/gwmock_sevn/__init__.py", "src/gwmock_sevn/version.py"]
 
 [tool.ruff]
 line-length = 120 # Matches Black's default
