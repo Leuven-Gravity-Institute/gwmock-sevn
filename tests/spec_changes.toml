@@ -21,3 +21,7 @@ reason = "Adds the pyright hook, and skips it on pre-commit.ci, which cannot run
 [[change]]
 item = "setting-changed: pyproject.toml [tool.suiteguard.spec]"
 reason = "Watches more settings: those of pyright, so that taking a file off the strict list has to be declared, and those of mutmut."
+
+[[change]]
+item = "setting-changed: .github/workflows/suiteguard.yml"
+reason = "The base-tests and coverage jobs restore the track tables that ci.yml saves on main, since GitLab limits downloads. They save no cache, and the tests still check each file's digest. The checks themselves are unchanged."
